@@ -1,5 +1,7 @@
 name: Build Win7 EXE & Create Release
 
+仅支持在 GitHub 网页端 Actions 页面手动点击 "Run workflow" 触发
+
 on:
 workflow_dispatch:
 inputs:
@@ -11,7 +13,7 @@ type: string
 entry_script:
 description: '入口 Python 文件名（需位于仓库根目录）'
 required: true
-default: 'sales_avg_price_app.py'
+default: 'test.py'
 type: string
 app_name:
 description: '生成的 EXE 软件名称（不含 .exe 后缀）'
@@ -34,75 +36,147 @@ steps:
   - name: 检出仓库代码
     uses: actions/checkout@v4
 
-  # 2. 配置 Python 3.8.10 (32位 x86 架构，同时兼容 32/64 位 Win7)
+  # 2. 配置 Python 3.8.10 (32位 x86 架构，同时兼容 32 位与 64 位 Win7 / Win10 / Win11)
   - name: 安装 Python 3.8.10 (32-bit)
     uses: actions/setup-python@v5
     with:
       python-version: '3.8.10'
       architecture: 'x86'
 
-  # 3. 安装锁定兼容版本的依赖库
-  - name: 安装依赖库 (Pandas / Openpyxl / PyInstaller)
+  # 3. 打包前进行 Python 语法校验，提前拦截语法错误
+  - name: 校验 Python 代码语法
+    shell: pwsh
+    env:
+      ENTRY_SCRIPT: ${{ inputs.entry_script }}
+    run: |
+      [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+      if (-not (Test-Path -LiteralPath $env:ENTRY_SCRIPT)) {
+        Write-Error "找不到入口文件: $($env:ENTRY_SCRIPT)，请确认该文件位于仓库根目录！"
+        exit 1
+      }
+      python -m py_compile "$env:ENTRY_SCRIPT"
+      if ($LASTEXITCODE -ne 0) {
+        Write-Error "Python 语法检查未通过，终止打包！"
+        exit $LASTEXITCODE
+      }
+      Write-Host "语法检查通过: $($env:ENTRY_SCRIPT)"
+
+  # 4. 安装锁定兼容版本的依赖库（支持 Python 3.8 与 .xlsx/.xls 离线读写）
+  - name: 安装依赖库 (NumPy / Pandas / Openpyxl / Xlrd / PyInstaller)
     shell: pwsh
     run: |
-      python -m pip install --upgrade pip
-      pip install pandas==2.0.3 openpyxl==3.1.5 pyinstaller==5.13.2
+      [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+      python -m pip install --upgrade "pip<25" "setuptools<70" wheel
+      if ($LASTEXITCODE -ne 0) { exit$LASTEXITCODE }
 
-  # 4. 提取 32 位通用 C 运行库 (Universal CRT)，防止老旧未打补丁的 Win7 报 DLL 缺失
+      pip install numpy==1.24.4 pandas==2.0.3 openpyxl==3.1.5 xlrd==2.0.1 pyinstaller==5.13.2
+      if ($LASTEXITCODE -ne 0) { exit$LASTEXITCODE }
+
+      python -c "import tkinter, pandas, openpyxl, xlrd; print('依赖导入校验通过')"
+      if ($LASTEXITCODE -ne 0) { exit$LASTEXITCODE }
+
+  # 5. 收集 32 位通用 C 运行库 (Universal CRT)，防止老旧未打补丁的 Win7 报 DLL 缺失
+  #    优先采用 Windows SDK Redist 官方下向兼容版 DLL 覆盖，保证 Win7 兼容性
   - name: 收集 Win7 兼容所需的 UCRT 运行库
     shell: pwsh
     run: |
+      [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
       New-Item -ItemType Directory -Force -Path "ucrt_dlls" | Out-Null
-      Copy-Item "C:\Windows\SysWOW64\ucrtbase.dll" -Destination "ucrt_dlls\" -ErrorAction SilentlyContinue
-      Copy-Item "C:\Windows\SysWOW64\api-ms-win-crt-*.dll" -Destination "ucrt_dlls\" -ErrorAction SilentlyContinue
-      $dllCount = (Get-ChildItem "ucrt_dlls\*.dll").Count
-      Write-Host "已收集 $dllCount 个 UCRT DLL 文件用于内置打包。"
 
-  # 5. 使用 PyInstaller 打包单文件无黑框 EXE，并同时打一个 ZIP 压缩包方便微信/浏览器传输
+      $searchDirs = @(
+        "C:\Windows\SysWOW64",
+        "C:\Windows\SysWOW64\downlevel",
+        "C:\Program Files (x86)\Windows Kits\10\Redist\ucrt\DLLs\x86"
+      )
+
+      $sdkUcrt = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Redist\*\ucrt\DLLs\x86" -Directory -ErrorAction SilentlyContinue |
+        Sort-Object FullName |
+        Select-Object -Last 1
+      if ($sdkUcrt) {
+        $searchDirs +=$sdkUcrt.FullName
+      }
+
+      foreach ($dir in$searchDirs) {
+        if (Test-Path $dir) {
+          Copy-Item (Join-Path $dir "ucrtbase.dll") -Destination "ucrt_dlls\" -Force -ErrorAction SilentlyContinue
+          Copy-Item (Join-Path $dir "api-ms-win-crt-*.dll") -Destination "ucrt_dlls\" -Force -ErrorAction SilentlyContinue
+        }
+      }
+
+      $dllCount = (Get-ChildItem "ucrt_dlls\*.dll" -ErrorAction SilentlyContinue).Count
+      Write-Host "已收集 $dllCount 个 32 位 UCRT DLL 文件用于内置打包。"
+
+  # 6. 使用 PyInstaller 打包单文件无黑框 EXE，并同步生成 ZIP 压缩包
   - name: 执行 PyInstaller 打包
     shell: pwsh
+    env:
+      ENTRY_SCRIPT: ${{ inputs.entry_script }}
+      APP_NAME: ${{ inputs.app_name }}
     run: |
-      $scriptFile = "${{ inputs.entry_script }}"
-      $appName = "${{ inputs.app_name }}"
-
-      if (-not (Test-Path $scriptFile)) {
-        Write-Error "找不到入口文件: $scriptFile，请确认文件名是否正确！"
-        exit 1
-      }
+      [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+      $scriptFile =$env:ENTRY_SCRIPT
+      $appName =$env:APP_NAME
 
       $pyiArgs = @(
         "-F",
         "-w",
         "--clean",
         "--collect-all", "openpyxl",
+        "--hidden-import", "et_xmlfile",
+        "--hidden-import", "xlrd",
         "--name", $appName
       )
 
-      if ((Get-ChildItem "ucrt_dlls\*.dll").Count -gt 0) {
+      if ((Get-ChildItem "ucrt_dlls\*.dll" -ErrorAction SilentlyContinue).Count -gt 0) {
         $pyiArgs += @("--add-binary", "ucrt_dlls\*.dll;.")
       }
 
       $pyiArgs +=$scriptFile
       pyinstaller @pyiArgs
+      if ($LASTEXITCODE -ne 0) {
+        Write-Error "PyInstaller 打包失败！"
+        exit $LASTEXITCODE
+      }
 
-      # 生成一份 ZIP 压缩包，避免微信/QQ/浏览器直接拦截 .exe 下载
-      Compress-Archive -Path "dist\$appName.exe" -DestinationPath "dist\${appName}_Win7兼容版.zip" -Force
+      $exePath = Join-Path "dist" "$appName.exe"
+      if (-not (Test-Path -LiteralPath $exePath)) {
+        Write-Error "未找到生成的 EXE 文件: $exePath"
+        exit 1
+      }
 
-  # 6. 生成 Release 版本号（若手动输入为空，则自动使用 v1.0.<运行序号>）
+      $zipPath = Join-Path "dist" "${appName}_Win7兼容版.zip"
+      Compress-Archive -LiteralPath $exePath -DestinationPath$zipPath -Force
+      Write-Host "打包成功：$exePath"
+      Write-Host "已生成压缩包：$zipPath"
+
+  # 7. 同时将构建产物上传到 Actions Artifacts 留存备查
+  - name: 上传构建产物 (Artifacts)
+    uses: actions/upload-artifact@v4
+    with:
+      name: ${{ inputs.app_name }}-Win7-Build
+      path: |
+        dist/${{ inputs.app_name }}.exe
+        dist/${{ inputs.app_name }}_Win7兼容版.zip
+      retention-days: 30
+
+  # 8. 生成 Release 版本号（若手动输入为空，则自动使用 v1.0.<运行序号>）
   - name: 确定 Release 版本标签
     id: release_meta
     shell: pwsh
+    env:
+      INPUT_TAG: ${{ inputs.tag_name }}
     run: |
-      $inputTag = "${{ inputs.tag_name }}".Trim()
+      [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+      $inputTag =$env:INPUT_TAG.Trim()
       if ([string]::IsNullOrEmpty($inputTag)) {
         $tag = "v1.0.${{ github.run_number }}"
       } else {
         $tag =$inputTag
       }
-      echo "tag=$tag" >> $env:GITHUB_OUTPUT
+      "tag=$tag" \vert{} Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
       Write-Host "本次发布版本号: $tag"
 
-  # 7. 创建 GitHub Release 并自动上传 .exe 和 .zip 产物
+  # 9. 创建 GitHub Release 并自动上传 .exe 和 .zip 产物
   - name: 创建 GitHub Release 并上传安装包
     uses: softprops/action-gh-release@v2
     with:
@@ -114,7 +188,7 @@ steps:
       body: |
         ### 版本与兼容性说明
         - **支持系统**：Windows 7 SP1（32位 / 64位）、Windows 10、Windows 11
-        - **构建内核**：Python 3.8.10 (32-bit) + PyInstaller 5.13.2（已内置 Universal CRT 运行库）
+        - **构建内核**：Python 3.8.10 (32-bit) + Pandas 2.0.3 + Openpyxl 3.1.5 + PyInstaller 5.13.2（已内置 Universal CRT 运行库）
         - **使用方式**：下载下方 `.exe`（或解压 `.zip`）后直接双击运行，完全离线可用，无需安装 Python 环境。
       files: |
         dist/${{ inputs.app_name }}.exe
