@@ -1,0 +1,121 @@
+name: Build Win7 EXE & Create Release
+
+on:
+workflow_dispatch:
+inputs:
+tag_name:
+description: 'Release 版本号（留空则自动生成，如 v1.0.1）'
+required: false
+default: ''
+type: string
+entry_script:
+description: '入口 Python 文件名（需位于仓库根目录）'
+required: true
+default: 'sales_avg_price_app.py'
+type: string
+app_name:
+description: '生成的 EXE 软件名称（不含 .exe 后缀）'
+required: true
+default: '销售关联交易均价统计工具'
+type: string
+
+赋予工作流创建 Release 和上传附件的写权限
+
+permissions:
+contents: write
+
+jobs:
+build-win7-exe:
+name: 打包 Windows 7 兼容版 EXE
+runs-on: windows-latest
+
+steps:
+  # 1. 拉取仓库代码
+  - name: 检出仓库代码
+    uses: actions/checkout@v4
+
+  # 2. 配置 Python 3.8.10 (32位 x86 架构，同时兼容 32/64 位 Win7)
+  - name: 安装 Python 3.8.10 (32-bit)
+    uses: actions/setup-python@v5
+    with:
+      python-version: '3.8.10'
+      architecture: 'x86'
+
+  # 3. 安装锁定兼容版本的依赖库
+  - name: 安装依赖库 (Pandas / Openpyxl / PyInstaller)
+    shell: pwsh
+    run: |
+      python -m pip install --upgrade pip
+      pip install pandas==2.0.3 openpyxl==3.1.5 pyinstaller==5.13.2
+
+  # 4. 提取 32 位通用 C 运行库 (Universal CRT)，防止老旧未打补丁的 Win7 报 DLL 缺失
+  - name: 收集 Win7 兼容所需的 UCRT 运行库
+    shell: pwsh
+    run: |
+      New-Item -ItemType Directory -Force -Path "ucrt_dlls" | Out-Null
+      Copy-Item "C:\Windows\SysWOW64\ucrtbase.dll" -Destination "ucrt_dlls\" -ErrorAction SilentlyContinue
+      Copy-Item "C:\Windows\SysWOW64\api-ms-win-crt-*.dll" -Destination "ucrt_dlls\" -ErrorAction SilentlyContinue
+      $dllCount = (Get-ChildItem "ucrt_dlls\*.dll").Count
+      Write-Host "已收集 $dllCount 个 UCRT DLL 文件用于内置打包。"
+
+  # 5. 使用 PyInstaller 打包单文件无黑框 EXE，并同时打一个 ZIP 压缩包方便微信/浏览器传输
+  - name: 执行 PyInstaller 打包
+    shell: pwsh
+    run: |
+      $scriptFile = "${{ inputs.entry_script }}"
+      $appName = "${{ inputs.app_name }}"
+
+      if (-not (Test-Path $scriptFile)) {
+        Write-Error "找不到入口文件: $scriptFile，请确认文件名是否正确！"
+        exit 1
+      }
+
+      $pyiArgs = @(
+        "-F",
+        "-w",
+        "--clean",
+        "--collect-all", "openpyxl",
+        "--name", $appName
+      )
+
+      if ((Get-ChildItem "ucrt_dlls\*.dll").Count -gt 0) {
+        $pyiArgs += @("--add-binary", "ucrt_dlls\*.dll;.")
+      }
+
+      $pyiArgs +=$scriptFile
+      pyinstaller @pyiArgs
+
+      # 生成一份 ZIP 压缩包，避免微信/QQ/浏览器直接拦截 .exe 下载
+      Compress-Archive -Path "dist\$appName.exe" -DestinationPath "dist\${appName}_Win7兼容版.zip" -Force
+
+  # 6. 生成 Release 版本号（若手动输入为空，则自动使用 v1.0.<运行序号>）
+  - name: 确定 Release 版本标签
+    id: release_meta
+    shell: pwsh
+    run: |
+      $inputTag = "${{ inputs.tag_name }}".Trim()
+      if ([string]::IsNullOrEmpty($inputTag)) {
+        $tag = "v1.0.${{ github.run_number }}"
+      } else {
+        $tag =$inputTag
+      }
+      echo "tag=$tag" >> $env:GITHUB_OUTPUT
+      Write-Host "本次发布版本号: $tag"
+
+  # 7. 创建 GitHub Release 并自动上传 .exe 和 .zip 产物
+  - name: 创建 GitHub Release 并上传安装包
+    uses: softprops/action-gh-release@v2
+    with:
+      tag_name: ${{ steps.release_meta.outputs.tag }}
+      name: ${{ inputs.app_name }}${{ steps.release_meta.outputs.tag }} (Win7 兼容版)
+      draft: false
+      prerelease: false
+      generate_release_notes: true
+      body: |
+        ### 版本与兼容性说明
+        - **支持系统**：Windows 7 SP1（32位 / 64位）、Windows 10、Windows 11
+        - **构建内核**：Python 3.8.10 (32-bit) + PyInstaller 5.13.2（已内置 Universal CRT 运行库）
+        - **使用方式**：下载下方 `.exe`（或解压 `.zip`）后直接双击运行，完全离线可用，无需安装 Python 环境。
+      files: |
+        dist/${{ inputs.app_name }}.exe
+        dist/${{ inputs.app_name }}_Win7兼容版.zip
