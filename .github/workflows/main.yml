@@ -1,50 +1,43 @@
-name: Build Win7 EXE & Create Release
-
-仅支持在 GitHub 网页端 Actions 页面手动点击 "Run workflow" 触发
+name: "Build Win7 EXE and Create Release"
 
 on:
 workflow_dispatch:
 inputs:
 tag_name:
-description: 'Release 版本号（留空则自动生成，如 v1.0.1）'
+description: "Release 版本号（留空则自动生成，如 v1.0.1）"
 required: false
-default: ''
+default: ""
 type: string
 entry_script:
-description: '入口 Python 文件名（需位于仓库根目录）'
+description: "入口 Python 文件名（需位于仓库根目录）"
 required: true
-default: 'test.py'
+default: "test.py"
 type: string
 app_name:
-description: '生成的 EXE 软件名称（不含 .exe 后缀）'
+description: "生成的 EXE 软件名称（不含 .exe 后缀）"
 required: true
-default: '销售关联交易均价统计工具'
+default: "销售关联交易均价统计工具"
 type: string
-
-赋予工作流创建 Release 和上传附件的写权限
 
 permissions:
 contents: write
 
 jobs:
 build-win7-exe:
-name: 打包 Windows 7 兼容版 EXE
+name: "Build Windows 7 EXE"
 runs-on: windows-latest
 
 steps:
-  # 1. 拉取仓库代码
-  - name: 检出仓库代码
+  - name: Checkout repository
     uses: actions/checkout@v4
 
-  # 2. 配置 Python 3.8.10 (32位 x86 架构，同时兼容 32 位与 64 位 Win7 / Win10 / Win11)
-  - name: 安装 Python 3.8.10 (32-bit)
+  - name: Setup Python 3.8.10 (32-bit)
     uses: actions/setup-python@v5
     with:
-      python-version: '3.8.10'
-      architecture: 'x86'
+      python-version: "3.8.10"
+      architecture: "x86"
 
-  # 3. 打包前进行 Python 语法校验，提前拦截语法错误
-  - name: 校验 Python 代码语法
+  - name: Check Python syntax
     shell: pwsh
     env:
       ENTRY_SCRIPT: ${{ inputs.entry_script }}
@@ -61,8 +54,7 @@ steps:
       }
       Write-Host "语法检查通过: $($env:ENTRY_SCRIPT)"
 
-  # 4. 安装锁定兼容版本的依赖库（支持 Python 3.8 与 .xlsx/.xls 离线读写）
-  - name: 安装依赖库 (NumPy / Pandas / Openpyxl / Xlrd / PyInstaller)
+  - name: Install dependencies
     shell: pwsh
     run: |
       [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -75,9 +67,7 @@ steps:
       python -c "import tkinter, pandas, openpyxl, xlrd; print('依赖导入校验通过')"
       if ($LASTEXITCODE -ne 0) { exit$LASTEXITCODE }
 
-  # 5. 收集 32 位通用 C 运行库 (Universal CRT)，防止老旧未打补丁的 Win7 报 DLL 缺失
-  #    优先采用 Windows SDK Redist 官方下向兼容版 DLL 覆盖，保证 Win7 兼容性
-  - name: 收集 Win7 兼容所需的 UCRT 运行库
+  - name: Collect Win7 UCRT DLLs
     shell: pwsh
     run: |
       [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -106,8 +96,7 @@ steps:
       $dllCount = (Get-ChildItem "ucrt_dlls\*.dll" -ErrorAction SilentlyContinue).Count
       Write-Host "已收集 $dllCount 个 32 位 UCRT DLL 文件用于内置打包。"
 
-  # 6. 使用 PyInstaller 打包单文件无黑框 EXE，并同步生成 ZIP 压缩包
-  - name: 执行 PyInstaller 打包
+  - name: Build EXE with PyInstaller
     shell: pwsh
     env:
       ENTRY_SCRIPT: ${{ inputs.entry_script }}
@@ -149,47 +138,43 @@ steps:
       Write-Host "打包成功：$exePath"
       Write-Host "已生成压缩包：$zipPath"
 
-  # 7. 同时将构建产物上传到 Actions Artifacts 留存备查
-  - name: 上传构建产物 (Artifacts)
+  - name: Upload build artifacts
     uses: actions/upload-artifact@v4
     with:
-      name: ${{ inputs.app_name }}-Win7-Build
+      name: win7-exe-build
       path: |
         dist/${{ inputs.app_name }}.exe
         dist/${{ inputs.app_name }}_Win7兼容版.zip
       retention-days: 30
 
-  # 8. 生成 Release 版本号（若手动输入为空，则自动使用 v1.0.<运行序号>）
-  - name: 确定 Release 版本标签
+  - name: Determine release tag
     id: release_meta
     shell: pwsh
     env:
       INPUT_TAG: ${{ inputs.tag_name }}
+      RUN_NUMBER: ${{ github.run_number }}
     run: |
       [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-      $inputTag =$env:INPUT_TAG.Trim()
-      if ([string]::IsNullOrEmpty($inputTag)) {
-        $tag = "v1.0.${{ github.run_number }}"
+      $inputTag = "$($env:INPUT_TAG)".Trim()
+      if ([string]::IsNullOrEmpty($inputTag)) {$tag = "v1.0.$($env:RUN_NUMBER)"
       } else {
         $tag =$inputTag
       }
       "tag=$tag" \vert{} Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
       Write-Host "本次发布版本号: $tag"
 
-  # 9. 创建 GitHub Release 并自动上传 .exe 和 .zip 产物
-  - name: 创建 GitHub Release 并上传安装包
+  - name: Create GitHub Release
     uses: softprops/action-gh-release@v2
     with:
       tag_name: ${{ steps.release_meta.outputs.tag }}
-      name: ${{ inputs.app_name }}${{ steps.release_meta.outputs.tag }} (Win7 兼容版)
+      name: "${{ inputs.app_name }}${{ steps.release_meta.outputs.tag }} (Win7 兼容版)"
       draft: false
       prerelease: false
       generate_release_notes: true
       body: |
-        ### 版本与兼容性说明
-        - **支持系统**：Windows 7 SP1（32位 / 64位）、Windows 10、Windows 11
-        - **构建内核**：Python 3.8.10 (32-bit) + Pandas 2.0.3 + Openpyxl 3.1.5 + PyInstaller 5.13.2（已内置 Universal CRT 运行库）
-        - **使用方式**：下载下方 `.exe`（或解压 `.zip`）后直接双击运行，完全离线可用，无需安装 Python 环境。
+        支持系统：Windows 7 SP1（32位 / 64位）、Windows 10、Windows 11
+        构建内核：Python 3.8.10 (32-bit) + Pandas 2.0.3 + Openpyxl 3.1.5 + PyInstaller 5.13.2（已内置 Universal CRT 运行库）
+        使用方式：下载下方 .exe（或解压 .zip）后直接双击运行，完全离线可用，无需安装 Python 环境。
       files: |
         dist/${{ inputs.app_name }}.exe
         dist/${{ inputs.app_name }}_Win7兼容版.zip
