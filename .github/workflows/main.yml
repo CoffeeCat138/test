@@ -120,7 +120,6 @@ jobs:
 
           $pyiArgs = @(
             "-F",
-            "-w",
             "--clean",
             "--collect-all", "openpyxl",
             "--hidden-import", "et_xmlfile",
