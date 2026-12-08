@@ -22,6 +22,11 @@ on:
 permissions:
   contents: write
 
+env:
+  # 让所有 Python 子进程使用 UTF-8 输出，避免 Windows cp1252 编码报错
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
+
 jobs:
   build-win7-exe:
     name: "Build Windows 7 EXE"
@@ -66,7 +71,8 @@ jobs:
           pip install --only-binary=:all: numpy==1.24.4 pandas==2.0.3 openpyxl==3.1.5 xlrd==2.0.1 pyinstaller==5.13.2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          python -c "import tkinter, pandas, openpyxl, xlrd; print('依赖导入校验通过')"
+          # 校验改为纯 ASCII 输出，避免 cp1252 编码问题
+          python -c "import tkinter, pandas, openpyxl, xlrd; print('dependency import check passed')"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Collect Win7 UCRT DLLs
