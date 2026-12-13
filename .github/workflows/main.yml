@@ -146,7 +146,7 @@ jobs:
           Copy-Item (Join-Path $selectedDir "*.dll") -Destination "$destDir\" -Force
 
           # 校验必备 DLL 完整性与 32 位架构（IMAGE_FILE_MACHINE_I386 = 0x014C）
-          python - << 'EOF'
+          $verifyScript = @'
           import glob, os, sys, pefile
 
           dlls = sorted(glob.glob("ucrt_dlls/*.dll"))
@@ -175,7 +175,8 @@ jobs:
                   sys.exit(1)
 
           print(f"OK: 已校验 {len(dlls)} 个 32 位 Win7 兼容 UCRT DLL。")
-          EOF
+          '@
+          $verifyScript | python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build EXE with PyInstaller
@@ -211,7 +212,7 @@ jobs:
           }
 
           # 若 Python 3.8 安装目录包含自带的 vcruntime140.dll，确保随包打入
-          $pyDir = python -c "import os, sys; print(os.path.dirname(sys.executable))"
+          $pyDir = (python -c "import os, sys; print(os.path.dirname(sys.executable))").Trim()
           $vcRuntime = Join-Path $pyDir "vcruntime140.dll"
           if (Test-Path -LiteralPath $vcRuntime) {
             $pyiArgs += @("--add-binary", "$vcRuntime;.")
@@ -231,7 +232,11 @@ jobs:
           }
 
           # 校验生成的 EXE 内部确实打包进了 UCRT 与 vcruntime140.dll
-          $tocOutput = pyi-archive_viewer -b -r "$exePath" | Out-String
+          $tocOutput = python -m PyInstaller.utils.cliutils.archive_viewer -b -r "$exePath" | Out-String
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "无法读取 EXE 包体清单！"
+            exit $LASTEXITCODE
+          }
           foreach ($mustHave in @("ucrtbase.dll", "api-ms-win-crt-runtime-l1-1-0.dll", "vcruntime140.dll")) {
             if ($tocOutput -notmatch [regex]::Escape($mustHave)) {
               Write-Error "产物校验失败：EXE 内缺少 $mustHave，可能在 Win7 上无法启动！"
