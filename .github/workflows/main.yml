@@ -18,6 +18,11 @@ on:
         required: true
         default: "销售关联交易均价统计工具"
         type: string
+      debug_console:
+        description: "是否保留黑色控制台窗口（排查 Win7 报错时可勾选）"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -29,12 +34,44 @@ env:
 
 jobs:
   build-win7-exe:
-    name: "Build Windows 7 EXE"
-    runs-on: windows-latest
+    name: "Build Windows 7 EXE (32-bit)"
+    # 固定 windows-2022，保留 Windows 10 SDK UCRT Redist 与稳定的 Python 3.8 构建环境
+    runs-on: windows-2022
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Validate inputs
+        id: meta
+        shell: pwsh
+        env:
+          ENTRY_SCRIPT: ${{ inputs.entry_script }}
+          APP_NAME: ${{ inputs.app_name }}
+          INPUT_TAG: ${{ inputs.tag_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+          $scriptFile = "$($env:ENTRY_SCRIPT)".Trim()
+          $appName = "$($env:APP_NAME)".Trim()
+          $inputTag = "$($env:INPUT_TAG)".Trim()
+
+          if ([string]::IsNullOrEmpty($scriptFile) -or -not (Test-Path -LiteralPath $scriptFile)) {
+            Write-Error "找不到入口文件: $scriptFile，请确认该文件位于仓库根目录！"
+            exit 1
+          }
+          if ([string]::IsNullOrEmpty($appName) -or ($appName -match '[\\/:*?"<>|]')) {
+            Write-Error "无效的应用名称: $appName（不能为空，且不能包含 \ / : * ? `" < > |）"
+            exit 1
+          }
+
+          $tag = if ([string]::IsNullOrEmpty($inputTag)) { "v1.0.$($env:RUN_NUMBER)" } else { $inputTag }
+
+          "entry_script=$scriptFile" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "app_name=$appName" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "入口脚本: $scriptFile | 软件名: $appName | 版本号: $tag"
 
       - name: Setup Python 3.8.10 (32-bit)
         uses: actions/setup-python@v5
@@ -45,13 +82,10 @@ jobs:
       - name: Check Python syntax
         shell: pwsh
         env:
-          ENTRY_SCRIPT: ${{ inputs.entry_script }}
+          ENTRY_SCRIPT: ${{ steps.meta.outputs.entry_script }}
         run: |
           [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-          if (-not (Test-Path -LiteralPath $env:ENTRY_SCRIPT)) {
-            Write-Error "找不到入口文件: $($env:ENTRY_SCRIPT)，请确认该文件位于仓库根目录！"
-            exit 1
-          }
+          python -c "import platform, struct; print('Python:', platform.python_version(), 'Arch:', struct.calcsize('P') * 8, 'bit')"
           python -m py_compile "$env:ENTRY_SCRIPT"
           if ($LASTEXITCODE -ne 0) {
             Write-Error "Python 语法检查未通过，终止打包！"
@@ -67,52 +101,89 @@ jobs:
           python -m pip install --upgrade "pip<25" "setuptools<70" wheel
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          # 强制使用预编译 wheel，若 32 位依赖缺失会立即报错，避免源码编译失败
-          pip install --only-binary=:all: numpy==1.24.4 pandas==2.0.3 openpyxl==3.1.5 xlrd==2.0.1 pyinstaller==5.13.2
+          # 仅对含 C 扩展的 numpy/pandas 强制预编译 wheel，避免纯 Python 间接依赖缺少 wheel 时误报失败
+          pip install --only-binary=numpy,pandas numpy==1.24.4 pandas==2.0.3 openpyxl==3.1.5 xlrd==2.0.1 pyinstaller==5.13.2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          # 校验改为纯 ASCII 输出，避免 cp1252 编码问题
-          python -c "import tkinter, pandas, openpyxl, xlrd; print('dependency import check passed')"
+          python -c "import tkinter, numpy, pandas, openpyxl, xlrd, pefile; print('dependency import check passed')"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Collect Win7 UCRT DLLs
+      - name: Collect Win7 UCRT Redist DLLs (x86)
         shell: pwsh
         run: |
           [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-          New-Item -ItemType Directory -Force -Path "ucrt_dlls" | Out-Null
+          $destDir = "ucrt_dlls"
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $destDir
+          New-Item -ItemType Directory -Force -Path $destDir | Out-Null
 
-          # 注意顺序：downlevel 放在最后，确保最终覆盖为 Win7 兼容版本
-          $searchDirs = @()
-
-          $sdkUcrt = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Redist\*\ucrt\DLLs\x86" -Directory -ErrorAction SilentlyContinue |
-            Sort-Object FullName |
-            Select-Object -Last 1
-          if ($sdkUcrt) {
-            $searchDirs += $sdkUcrt.FullName
-          }
-
-          $searchDirs += "C:\Windows\SysWOW64"
-          $searchDirs += "C:\Windows\SysWOW64\downlevel"
-
-          foreach ($dir in $searchDirs) {
-            if (Test-Path $dir) {
-              Copy-Item (Join-Path $dir "ucrtbase.dll") -Destination "ucrt_dlls\" -Force -ErrorAction SilentlyContinue
-              Copy-Item (Join-Path $dir "api-ms-win-crt-*.dll") -Destination "ucrt_dlls\" -Force -ErrorAction SilentlyContinue
+          # 严格仅从 Windows Kits Redist 收集 Win7 兼容的 32 位 App-Local UCRT
+          # 绝不从 C:\Windows\SysWOW64 拷贝高版本系统原生 ucrtbase.dll
+          $candidates = @()
+          $sdkDirs = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Redist\*\ucrt\DLLs\x86" -Directory -ErrorAction SilentlyContinue |
+            Sort-Object FullName
+          if ($sdkDirs) {
+            # 优先选用 Windows 10 SDK (10.0.19041 / 10.0.20348)，若无则取可用的最低版本 Redist
+            $win10Sdk = $sdkDirs | Where-Object { $_.FullName -match '10\.0\.(19041|20348)\.' } | Select-Object -First 1
+            if ($win10Sdk) {
+              $candidates += $win10Sdk.FullName
+            } else {
+              $candidates += ($sdkDirs | Select-Object -First 1).FullName
             }
           }
+          $legacySdk = "C:\Program Files (x86)\Windows Kits\10\Redist\ucrt\DLLs\x86"
+          if (Test-Path $legacySdk) {
+            $candidates += $legacySdk
+          }
 
-          $dllCount = (Get-ChildItem "ucrt_dlls\*.dll" -ErrorAction SilentlyContinue).Count
-          if ($dllCount -eq 0) {
-            Write-Error "未收集到任何 UCRT DLL，终止打包！请检查收集路径。"
+          $selectedDir = $candidates | Where-Object { Test-Path (Join-Path $_ "ucrtbase.dll") } | Select-Object -First 1
+          if (-not $selectedDir) {
+            Write-Error "未在 Windows Kits Redist 中找到包含 ucrtbase.dll 的 32 位 UCRT 目录，终止打包！"
             exit 1
           }
-          Write-Host "已收集 $dllCount 个 32 位 UCRT DLL 文件用于内置打包。"
+
+          Write-Host "选用 Win7 UCRT Redist 目录: $selectedDir"
+          # 完整拷贝 ucrtbase.dll + api-ms-win-crt-*.dll + api-ms-win-core-*.dll
+          Copy-Item (Join-Path $selectedDir "*.dll") -Destination "$destDir\" -Force
+
+          # 校验必备 DLL 完整性与 32 位架构（IMAGE_FILE_MACHINE_I386 = 0x014C）
+          python - << 'EOF'
+          import glob, os, sys, pefile
+
+          dlls = sorted(glob.glob("ucrt_dlls/*.dll"))
+          names = {os.path.basename(p).lower() for p in dlls}
+          required = {
+              "ucrtbase.dll",
+              "api-ms-win-crt-runtime-l1-1-0.dll",
+              "api-ms-win-crt-stdio-l1-1-0.dll",
+              "api-ms-win-crt-heap-l1-1-0.dll",
+              "api-ms-win-core-file-l1-2-0.dll",
+          }
+          missing = required - names
+          if missing:
+              print(f"ERROR: 缺少关键 Win7 UCRT DLL: {sorted(missing)}")
+              sys.exit(1)
+          if len(dlls) < 30:
+              print(f"ERROR: 收集到的 UCRT DLL 数量异常偏少 ({len(dlls)})")
+              sys.exit(1)
+
+          for p in dlls:
+              pe = pefile.PE(p, fast_load=True)
+              machine = pe.FILE_HEADER.Machine
+              pe.close()
+              if machine != 0x014C:
+                  print(f"ERROR: {p} 不是 32 位 x86 DLL (Machine=0x{machine:04X})")
+                  sys.exit(1)
+
+          print(f"OK: 已校验 {len(dlls)} 个 32 位 Win7 兼容 UCRT DLL。")
+          EOF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build EXE with PyInstaller
         shell: pwsh
         env:
-          ENTRY_SCRIPT: ${{ inputs.entry_script }}
-          APP_NAME: ${{ inputs.app_name }}
+          ENTRY_SCRIPT: ${{ steps.meta.outputs.entry_script }}
+          APP_NAME: ${{ steps.meta.outputs.app_name }}
+          DEBUG_CONSOLE: ${{ inputs.debug_console }}
         run: |
           [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
           $scriptFile = $env:ENTRY_SCRIPT
@@ -121,14 +192,29 @@ jobs:
           $pyiArgs = @(
             "-F",
             "--clean",
+            "--noconfirm",
             "--collect-all", "openpyxl",
             "--hidden-import", "et_xmlfile",
             "--hidden-import", "xlrd",
+            "--exclude-module", "matplotlib",
+            "--exclude-module", "scipy",
+            "--exclude-module", "pytest",
+            "--exclude-module", "IPython",
+            "--add-binary", "ucrt_dlls\*.dll;.",
             "--name", $appName
           )
 
-          if ((Get-ChildItem "ucrt_dlls\*.dll" -ErrorAction SilentlyContinue).Count -gt 0) {
-            $pyiArgs += @("--add-binary", "ucrt_dlls\*.dll;.")
+          if ($env:DEBUG_CONSOLE -ne "true") {
+            $pyiArgs += "-w"
+          } else {
+            Write-Host "已开启调试模式：保留控制台窗口"
+          }
+
+          # 若 Python 3.8 安装目录包含自带的 vcruntime140.dll，确保随包打入
+          $pyDir = python -c "import os, sys; print(os.path.dirname(sys.executable))"
+          $vcRuntime = Join-Path $pyDir "vcruntime140.dll"
+          if (Test-Path -LiteralPath $vcRuntime) {
+            $pyiArgs += @("--add-binary", "$vcRuntime;.")
           }
 
           $pyiArgs += $scriptFile
@@ -144,6 +230,16 @@ jobs:
             exit 1
           }
 
+          # 校验生成的 EXE 内部确实打包进了 UCRT 与 vcruntime140.dll
+          $tocOutput = pyi-archive_viewer -b -r "$exePath" | Out-String
+          foreach ($mustHave in @("ucrtbase.dll", "api-ms-win-crt-runtime-l1-1-0.dll", "vcruntime140.dll")) {
+            if ($tocOutput -notmatch [regex]::Escape($mustHave)) {
+              Write-Error "产物校验失败：EXE 内缺少 $mustHave，可能在 Win7 上无法启动！"
+              exit 1
+            }
+          }
+          Write-Host "产物校验通过：已确认内置 UCRT 与 vcruntime140.dll。"
+
           $zipPath = Join-Path "dist" "${appName}_Win7兼容版.zip"
           Compress-Archive -LiteralPath $exePath -DestinationPath $zipPath -Force
           Write-Host "打包成功：$exePath"
@@ -154,38 +250,23 @@ jobs:
         with:
           name: win7-exe-build
           path: |
-            dist/${{ inputs.app_name }}.exe
-            dist/${{ inputs.app_name }}_Win7兼容版.zip
+            dist/${{ steps.meta.outputs.app_name }}.exe
+            dist/${{ steps.meta.outputs.app_name }}_Win7兼容版.zip
           retention-days: 30
-
-      - name: Determine release tag
-        id: release_meta
-        shell: pwsh
-        env:
-          INPUT_TAG: ${{ inputs.tag_name }}
-          RUN_NUMBER: ${{ github.run_number }}
-        run: |
-          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-          $inputTag = "$($env:INPUT_TAG)".Trim()
-          if ([string]::IsNullOrEmpty($inputTag)) {
-            $tag = "v1.0.$($env:RUN_NUMBER)"
-          } else {
-            $tag = $inputTag
-          }
-          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          Write-Host "本次发布版本号: $tag"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.release_meta.outputs.tag }}
-          name: "${{ inputs.app_name }} ${{ steps.release_meta.outputs.tag }} (Win7 兼容版)"
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "${{ steps.meta.outputs.app_name }} ${{ steps.meta.outputs.tag }} (Win7 兼容版)"
           draft: false
           prerelease: false
+          make_latest: true
           body: |
             支持系统：Windows 7 SP1（32位 / 64位）、Windows 10、Windows 11
-            构建内核：Python 3.8.10 (32-bit) + Pandas 2.0.3 + Openpyxl 3.1.5 + PyInstaller 5.13.2（已内置 Universal CRT 运行库）
-            使用方式：下载下方 .exe（或解压 .zip）后直接双击运行，完全离线可用，无需安装 Python 环境。
+            构建内核：Python 3.8.10 (32-bit) + NumPy 1.24.4 + Pandas 2.0.3 + Openpyxl 3.1.5 + xlrd 2.0.1 + PyInstaller 5.13.2
+            运行库：已内置 32 位 Windows Kits Redist Universal CRT（含 `ucrtbase.dll`、`api-ms-win-crt-*.dll`、`api-ms-win-core-*.dll`）及 `vcruntime140.dll`
+            使用方式：下载下方 `.exe`（或解压 `.zip`）后直接双击运行，完全离线可用，无需安装 Python 环境。
           files: |
-            dist/${{ inputs.app_name }}.exe
-            dist/${{ inputs.app_name }}_Win7兼容版.zip
+            dist/${{ steps.meta.outputs.app_name }}.exe
+            dist/${{ steps.meta.outputs.app_name }}_Win7兼容版.zip
